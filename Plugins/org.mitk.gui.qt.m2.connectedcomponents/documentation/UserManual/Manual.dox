@@ -9,6 +9,8 @@
 
 The <b>Connected Components</b> view provides a complete pipeline for extracting, classifying,
 and exporting spatially connected regions from binary or multi-label segmentation images.
+Sections 4 and 5 also work on an existing label image, e.g. a connected-component image
+saved in an earlier session or created by another tool (see \ref cc_labelimage).
 
 The workflow runs top-to-bottom through five numbered sections:
 
@@ -30,12 +32,35 @@ Use the node-selection widget to choose an input image from the Data Manager.
 
 <table>
   <tr><th>Type</th><th>How it is used</th></tr>
-  <tr><td><tt>mitk::Image</tt> (binary, e.g. 0/1 or 0/255)</td><td>Used directly.</td></tr>
-  <tr><td><tt>mitk::MultiLabelSegmentation</tt></td><td>Group 0 is used as the binary working image.</td></tr>
+  <tr><td><tt>mitk::Image</tt> (binary, e.g. 0/1 or 0/255, or a label image)</td><td>Used directly.</td></tr>
+  <tr><td><tt>mitk::MultiLabelSegmentation</tt></td><td>Group 0 is used as the working image.</td></tr>
 </table>
 
-The selected image is the source for all subsequent morphology and connected-component
-operations.  It is never modified in-place; all results are written to new data nodes.
+The selected image is the source for all morphology and connected-component operations.
+Morphological cleanup (Section 2) modifies the selected node in place; connected-component
+labeling and group application write their results to new data nodes.
+
+\subsection cc_labelimage Label image used by Sections 4 and 5
+
+<em>Suggest 3 Groups</em>, <em>Apply Groups</em> and <em>Export CSV&hellip;</em> operate on a
+<b>label image</b>, in which every object carries its own non-zero integer value. The view
+chooses it as follows:
+
+<ul>
+  <li>If <em>Create Connected Components</em> was run in this session and its <tt>_CC</tt> node
+      still exists, the <tt>_CC</tt> result is used while its source image, the <tt>_CC</tt> node
+      itself, or nothing is selected.
+  <li>Otherwise the selected image itself is used as the label image (group 0 for a
+      <tt>mitk::MultiLabelSegmentation</tt>). Connected-component labeling is then not needed.
+</ul>
+
+Object sizes are counted per label value each time one of these actions runs, and the
+statistics label in Section 3 is refreshed accordingly. Label values need not be contiguous
+or sorted by size.
+
+\warning A plain binary mask selected without a matching <tt>_CC</tt> result is read as a
+label image with a single label: all foreground voxels count as one object. Run
+<em>Create Connected Components</em> first to separate the objects.
 
 ---
 
@@ -45,7 +70,8 @@ Pre-process the binary mask before labeling to close gaps, remove noise, or fill
 
 \subsection cc_sec2_radius Radius (vx)
 
-Integer voxel radius of the spherical (ball) structuring element used by all four operations.
+Integer voxel radius of the spherical (ball) structuring element used by <em>Erode</em>,
+<em>Dilate</em> and <em>Close</em>. <em>Fill Holes</em> ignores it.
 Range: 1&ndash;50.  Default: 1.
 
 \subsection cc_sec2_buttons Morphology Buttons
@@ -74,11 +100,14 @@ Range: 1&ndash;50.  Default: 1.
   </tr>
 </table>
 
-Each operation commits its result back into the selected node:
+The foreground is the value of the first non-zero voxel in the image (typically 1 or 255);
+all other values are treated as background. Apply morphology to binary masks only.
+
+Each operation writes its result back into the selected node, replacing the previous content:
 <ul>
   <li>For a plain <tt>mitk::Image</tt>: replaces the node data.
-  <li>For a <tt>mitk::MultiLabelSegmentation</tt>: appends the result as a new group,
-      preserving the original group 0.
+  <li>For a <tt>mitk::MultiLabelSegmentation</tt>: replaces the image of group 0 with the
+      binarised result (foreground = label value 1).
 </ul>
 
 \note Operations can be chained. For example, apply <em>Fill Holes</em> followed by
@@ -103,9 +132,12 @@ Use 6-connectivity to keep touching but non-overlapping objects separate.
 \subsection cc_sec3_run Create Connected Components
 
 Runs ITK <tt>ConnectedComponentImageFilter</tt> on the (optionally pre-processed) input.
+All non-zero voxels are foreground, so touching voxels with different values are merged into
+one component.
 
-The output is a new relabeled <tt>mitk::Image</tt> (pixel type <tt>unsigned short</tt>)
-stored as <b><tt>&lt;sourceName&gt;_CC</tt></b> in the Data Manager.
+The output is a new relabeled <tt>mitk::Image</tt> (pixel type <tt>unsigned short</tt>) with
+the geometry of the input, stored as <b><tt>&lt;sourceName&gt;_CC</tt></b> below the source
+node in the Data Manager. Re-running replaces the data of an existing node of that name.
 
 <ul>
   <li>Component labels are re-assigned 1 &hellip; N sorted <em>descending</em> by size:
@@ -118,8 +150,9 @@ The statistics label below the button reports:
 Components: <N>   |   Min size: <m> vx   |   Max size: <M> vx
 \endcode
 
-\note The connected-component result is required for Group assignment and CSV export.
-Re-run this step whenever the input image or morphology settings change.
+\note Re-run this step whenever the input image changes, e.g. after a morphological edit:
+Sections 4 and 5 keep using the existing <tt>_CC</tt> result while its source is selected
+(see \ref cc_labelimage).
 
 ---
 
@@ -135,17 +168,20 @@ group's [min, max] range (inclusive, in voxels).
   <tr><th>Button</th><th>Effect</th></tr>
   <tr>
     <td><b>Suggest 3 Groups</b></td>
-    <td>Automatically creates three groups named <em>Small</em>, <em>Medium</em>, and <em>Large</em>
-        using the 33rd and 67th percentile of the component-size distribution as thresholds.</td>
+    <td>Replaces all groups with three groups named <em>Small</em>, <em>Medium</em>, and
+        <em>Large</em> that split the range [smallest, largest component size] into three
+        intervals of equal width.</td>
   </tr>
   <tr>
     <td><b>Add Group</b></td>
-    <td>Appends a new empty group with the full size range [0, max].</td>
+    <td>Appends a group named <em>Group N</em> with the full size range
+        [0, largest component size].</td>
   </tr>
   <tr>
     <td><b>Apply Groups</b></td>
-    <td>Creates a <tt>mitk::MultiLabelSegmentation</tt> node (<tt>&lt;CC_name&gt;_Groups</tt>)
-        where each voxel is coloured according to its group.</td>
+    <td>Creates a <tt>mitk::MultiLabelSegmentation</tt> node
+        (<tt>&lt;labelImageName&gt;_Groups</tt>) where each voxel is coloured according to its
+        group.</td>
   </tr>
 </table>
 
@@ -155,23 +191,32 @@ Each group row exposes the following controls:
 
 <table>
   <tr><th>Control</th><th>Description</th></tr>
-  <tr><td><b>Name</b> text field</td><td>Editable label used in the CSV export and the output segmentation.</td></tr>
-  <tr><td><b>Min / Max</b> spin boxes</td><td>Inclusive voxel-count range.  The match count updates live.</td></tr>
-  <tr><td><b>Color</b> button</td><td>Opens a colour picker; the chosen colour is applied to the corresponding <tt>mitk::Label</tt>.</td></tr>
-  <tr><td><b>Match count</b> label</td><td>Number of components that currently fall inside this group's size range.</td></tr>
-  <tr><td><b>Remove</b> button (&times;)</td><td>Deletes this group row.</td></tr>
+  <tr><td>Group title</td><td>Group name, used as label name in the output segmentation and as
+      <tt>groupLabel</tt> in the CSV export. It is set when the group is created and cannot be
+      edited.</td></tr>
+  <tr><td><b>Min voxels / Max voxels</b> spin boxes</td><td>Inclusive voxel-count range. Min is
+      kept &le; Max, and both are limited to the largest component size. The match count
+      updates live.</td></tr>
+  <tr><td><b>Color</b> button</td><td>Opens a colour picker; the colour is used for the group's
+      label the next time <em>Apply Groups</em> runs.</td></tr>
+  <tr><td><b>Components in group</b> label</td><td>Number of components that currently fall
+      inside this group's size range.</td></tr>
+  <tr><td><b>Remove</b> button</td><td>Deletes this group.</td></tr>
 </table>
 
 \subsection cc_sec4_apply Applying Groups
 
-<b>Apply Groups</b> converts the current CC image into a <tt>mitk::MultiLabelSegmentation</tt>:
+<b>Apply Groups</b> converts the label image (see \ref cc_labelimage) into a
+<tt>mitk::MultiLabelSegmentation</tt>:
 <ul>
-  <li>Each component is assigned the label value of the <em>first</em> matching group
-      (1-based, top-to-bottom order).
+  <li>Each component is assigned the label value of its group (1-based, top-to-bottom
+      order). If the size ranges overlap, the <em>last</em> matching group wins.
   <li>Components that match no group remain background (0).
-  <li>Label names and colours are taken directly from the group widgets.
-  <li>The result node (<tt>&lt;CC_name&gt;_Groups</tt>) is added as a child of the CC
-      node and is immediately visible in all render windows.
+  <li>Label names and colours are taken from the group widgets. Groups without any matching
+      component get no label.
+  <li>The result node (<tt>&lt;labelImageName&gt;_Groups</tt>) is added as a child of the label
+      image node and is immediately visible in all render windows. Applying again replaces its
+      data.
 </ul>
 
 ---
@@ -179,7 +224,7 @@ Each group row exposes the following controls:
 \section cc_sec5 Section 5 — CSV Export
 
 Exports spatial coordinates, cluster identifiers, and optional feature data for all
-connected components.
+objects of the label image (see \ref cc_labelimage).
 
 \subsection cc_sec5_features Feature Image Selection
 
@@ -195,21 +240,22 @@ Three image types are supported:
   </tr>
   <tr>
     <td><tt>mitk::MultiLabelSegmentation</tt></td>
-    <td>One column <tt>&lt;nodeName&gt;_label</tt>: integer label value of group 0 at
+    <td>One column <tt>&lt;nodeName&gt;_label</tt>: label value of group 0 at
         the sampled position.</td>
   </tr>
   <tr>
     <td><tt>m2::SpectrumImage</tt> (imzML, profile or centroid)</td>
-    <td>One column per m/z bin: <tt>&lt;nodeName&gt;_mz_&lt;value&gt;</tt>.
-        For <b>profile</b> data the intensity is read directly from the matching bin.
-        For <b>centroid</b> data each peak is matched to the nearest global-axis column
-        within the image's configured tolerance (Da or PPM); columns with no matching
-        peak are written as 0.</td>
+    <td>One column per value of the image's m/z axis: <tt>&lt;nodeName&gt;_mz_&lt;value&gt;</tt>.
+        Each value of the spectrum at the sampled pixel is assigned to the nearest m/z-axis
+        column within the image's configured tolerance (Da or ppm); columns without a match
+        are written as 0. This handles profile data and (processed) centroid data with
+        per-spectrum m/z values alike. Spectrum image stacks are skipped.</td>
   </tr>
 </table>
 
+Feature images are sampled at the world position of each label-image voxel (nearest voxel).
 Positions that lie outside the spatial extent of a feature image produce <tt>NaN</tt>.
-Background pixels of a <tt>SpectrumImage</tt> (index value == 0) produce 0.
+Pixels of a <tt>SpectrumImage</tt> without a spectrum produce 0.
 
 \subsection cc_sec5_mode Export Mode
 
@@ -224,8 +270,8 @@ x_world, y_world, z_world, clusterID, groupLabel, [feature columns…]
 <table>
   <tr><th>Column</th><th>Description</th></tr>
   <tr><td><tt>x_world</tt>, <tt>y_world</tt>, <tt>z_world</tt></td><td>World-space coordinates of the voxel centre (mm).</td></tr>
-  <tr><td><tt>clusterID</tt></td><td>Relabeled component index (1 = largest, N = smallest).</td></tr>
-  <tr><td><tt>groupLabel</tt></td><td>Name of the matched size group, or empty if unassigned.</td></tr>
+  <tr><td><tt>clusterID</tt></td><td>Label value of the voxel. For a <tt>_CC</tt> result: 1 = largest, N = smallest.</td></tr>
+  <tr><td><tt>groupLabel</tt></td><td>Name of the matched size group (last match on overlap), or empty if unassigned.</td></tr>
   <tr><td>feature columns</td><td>Values sampled from each selected feature image at the same world position.</td></tr>
 </table>
 
@@ -233,8 +279,8 @@ Use this mode when per-voxel features are required, e.g. for training a machine-
 
 \subsubsection cc_sec5_objectwise Object-wise
 
-One row per connected component; feature values are the <b>mean</b> over all voxels
-belonging to that component (NaN-excluded).
+One row per object, sorted by <tt>clusterID</tt>; feature values are the <b>mean</b> over all
+voxels belonging to that object (NaN-excluded).
 
 \code
 x_center, y_center, z_center, clusterID, size, groupLabel, [mean feature columns…]
@@ -242,11 +288,11 @@ x_center, y_center, z_center, clusterID, size, groupLabel, [mean feature columns
 
 <table>
   <tr><th>Column</th><th>Description</th></tr>
-  <tr><td><tt>x_center</tt>, <tt>y_center</tt>, <tt>z_center</tt></td><td>Centroid of the component in world space (mm).</td></tr>
-  <tr><td><tt>clusterID</tt></td><td>Component index.</td></tr>
+  <tr><td><tt>x_center</tt>, <tt>y_center</tt>, <tt>z_center</tt></td><td>Centroid of the object in world space (mm): mean of its voxel centres.</td></tr>
+  <tr><td><tt>clusterID</tt></td><td>Label value of the object.</td></tr>
   <tr><td><tt>size</tt></td><td>Number of voxels in the component.</td></tr>
   <tr><td><tt>groupLabel</tt></td><td>Size-group name, or empty if unassigned.</td></tr>
-  <tr><td>mean feature columns</td><td>Per-column mean over all valid (non-NaN) voxel samples. Columns with no valid samples are written as <tt>NaN</tt>.</td></tr>
+  <tr><td>mean feature columns</td><td>Per-column mean over all valid (non-NaN) voxel samples. Columns with no valid samples are written as <tt>NaN</tt>. <tt>SpectrumImage</tt> pixels without a spectrum contribute 0.</td></tr>
 </table>
 
 Use this mode for downstream statistical analysis where one measurement per object is
@@ -260,8 +306,8 @@ Opens a save-file dialog. The default filename is:
   <li><tt>cc_export_objectwise.csv</tt> &mdash; object-wise mode
 </ul>
 
-The file uses <tt>.</tt> as the decimal separator, 6 significant digits for floating-point
-values, and 4 decimal places for m/z column headers.
+The file is comma-separated, uses <tt>.</tt> as the decimal separator, 6 significant digits
+for floating-point values, and 4 decimal places for m/z column headers.
 
 \note No feature images need to be selected. Exporting with an empty selection produces a
 coordinate + cluster-ID table only.
@@ -282,21 +328,26 @@ coordinate + cluster-ID table only.
   <li>Choose Pixel-wise or Object-wise mode and click <b>Export CSV&hellip;</b>.
 </ol>
 
+To group or export an existing label image, select it in Section 1 and continue with
+Section 4 or 5; skip Sections 2 and 3.
+
 ---
 
 \section cc_notes Notes and Limitations
 
 <ul>
-  <li>The working pixel type is <tt>unsigned short</tt> (0&ndash;65535). Input images are
-      automatically cast. Inputs with more than 65&thinsp;534 distinct components will overflow
-      the label range.
-  <li>Morphology operations act on the currently loaded working image, not on the
-      connected-component result. Always re-run <em>Create Connected Components</em> after
-      morphological edits.
+  <li>The working pixel type is <tt>unsigned short</tt> (0&ndash;65535). Input and label
+      images of other pixel types are cast automatically; values outside this range or with a
+      fractional part are not preserved. If labeling finds more than 65&thinsp;535 components,
+      only the largest 65&thinsp;535 are kept and the rest become background (a warning is
+      logged).
+  <li>Morphology operations act on the selected image, not on the connected-component
+      result. Always re-run <em>Create Connected Components</em> after morphological edits.
   <li>A component that fits into more than one group (overlapping size ranges) is assigned
-      to the <em>first</em> matching group (top-to-bottom order in the list).
-  <li>For <tt>SpectrumImage</tt> features, only spectra at valid index positions (&gt; 0)
-      contribute data. Pixels outside the acquisition area are written as 0.
+      to the <em>last</em> matching group (top-to-bottom order in the list), both in
+      <em>Apply Groups</em> and in the CSV export.
+  <li>For <tt>SpectrumImage</tt> features, only pixels with a spectrum contribute data.
+      Pixels outside the acquisition area are written as 0.
   <li>Very large images with many SpectrumImage feature columns can take several minutes in
       pixel-wise mode because each voxel requires a full spectrum lookup. Object-wise mode
       is significantly faster in that case.
