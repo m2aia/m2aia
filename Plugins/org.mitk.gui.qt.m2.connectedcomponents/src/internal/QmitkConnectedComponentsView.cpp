@@ -227,6 +227,97 @@ mitk::Image* QmitkConnectedComponentsView::ResolveConnectedComponentImage(mitk::
   return dynamic_cast<mitk::Image *>(node->GetData());
 }
 
+mitk::DataNode* QmitkConnectedComponentsView::ResolveLabelNode() const
+{
+  mitk::DataNode *selected = m_Controls.segmentationSelection->GetSelectedNode();
+  const bool ccValid = m_CCNode.IsNotNull() && GetDataStorage()->Exists(m_CCNode);
+  if (ccValid && (!selected || selected == m_CCSourceNode || selected == m_CCNode))
+    return m_CCNode;
+  return selected;
+}
+
+bool QmitkConnectedComponentsView::LoadLabelImage(mitk::DataNode *&labelNode,
+                                                  mitk::Image::Pointer &labelImage,
+                                                  std::map<PixelType, unsigned long> &labelSizes)
+{
+  labelNode = ResolveLabelNode();
+  if (!labelNode)
+  {
+    QMessageBox::warning(m_Parent, "No selection",
+                         "Please select a segmentation / connected-component image.");
+    return false;
+  }
+
+  mitk::Image *raw = ResolveConnectedComponentImage(labelNode);
+  if (!raw)
+  {
+    QMessageBox::warning(m_Parent, "Error", "Selected node does not contain a supported label image.");
+    return false;
+  }
+
+  labelSizes.clear();
+  try
+  {
+    // Pixel access in this view uses PixelType; convert other pixel types once.
+    labelImage = raw;
+    if (raw->GetPixelType() != mitk::MakeScalarPixelType<PixelType>())
+    {
+      LabelImageType::Pointer itkLabels;
+      mitk::CastToItkImage(raw, itkLabels);
+      labelImage = mitk::Image::New();
+      mitk::CastToMitkImage(itkLabels, labelImage);
+      labelImage->SetGeometry(raw->GetGeometry()->Clone());
+    }
+
+    // Count voxels per label. Labels of an image not created by this view
+    // need not be contiguous or sorted by size, so sizes are kept per label value.
+    const auto *dims = labelImage->GetDimensions();
+    const std::size_t total = std::accumulate(dims, dims + labelImage->GetDimension(),
+                                              std::size_t{1}, std::multiplies<std::size_t>{});
+    mitk::ImagePixelReadAccessor<PixelType, 3> reader(labelImage);
+    const PixelType *data = reader.GetData();
+    std::for_each(data, data + total, [&labelSizes](PixelType lbl)
+    {
+      if (lbl > 0)
+        ++labelSizes[lbl];
+    });
+  }
+  catch (const std::exception &e)
+  {
+    QMessageBox::critical(m_Parent, "Error",
+                          QString("Cannot read label image '%1':\n%2")
+                            .arg(QString::fromStdString(labelNode->GetName()), e.what()));
+    return false;
+  }
+
+  m_ComponentSizes.clear();
+  m_ComponentSizes.reserve(labelSizes.size());
+  for (const auto &kv : labelSizes)
+    m_ComponentSizes.push_back(kv.second);
+  std::sort(m_ComponentSizes.begin(), m_ComponentSizes.end(), std::greater<unsigned long>{});
+  UpdateComponentStats();
+
+  MITK_INFO << "Using label image '" << labelNode->GetName() << "' with "
+            << labelSizes.size() << " labels";
+  return true;
+}
+
+void QmitkConnectedComponentsView::UpdateComponentStats()
+{
+  const unsigned long minSz = m_ComponentSizes.empty() ? 0 : m_ComponentSizes.back();
+  const unsigned long maxSz = m_ComponentSizes.empty() ? 0 : m_ComponentSizes.front();
+  m_Controls.labelStats->setText(
+    QString("Components: %1   |   Min size: %2 vx   |   Max size: %3 vx")
+      .arg(static_cast<int>(m_ComponentSizes.size()))
+      .arg(minSz)
+      .arg(maxSz));
+
+  for (auto *gw : m_GroupWidgets)
+    gw->SetAbsoluteMax(static_cast<int>(maxSz));
+
+  UpdateGroupCountLabels();
+}
+
 // ---------------------------------------------------------------------------
 // Morphology helpers (ITK fixed-type)
 
@@ -425,6 +516,7 @@ void QmitkConnectedComponentsView::OnCreateConnectedComponents()
 
   m_ComponentSizes.clear();
   m_CCNode = nullptr;
+  m_CCSourceNode = nullptr;
 
   mitk::ProgressBar::GetInstance()->AddStepsToDo(3);
 
@@ -516,23 +608,11 @@ void QmitkConnectedComponentsView::OnCreateConnectedComponents()
     outNode->SetData(ccMitkImage);
     outNode->SetBoolProperty("binary", false);
     m_CCNode = outNode;
+    m_CCSourceNode = node;
 
     mitk::RenderingManager::GetInstance()->RequestUpdateAll();
 
-    // ---- Update stats label ----
-    unsigned long minSz = m_ComponentSizes.empty() ? 0 : m_ComponentSizes.back();
-    unsigned long maxSz = m_ComponentSizes.empty() ? 0 : m_ComponentSizes.front();
-    m_Controls.labelStats->setText(
-      QString("Components: %1   |   Min size: %2 vx   |   Max size: %3 vx")
-        .arg(static_cast<int>(m_ComponentSizes.size()))
-        .arg(minSz)
-        .arg(maxSz));
-
-    // Update group spinbox limits
-    for (auto *gw : m_GroupWidgets)
-      gw->SetAbsoluteMax(static_cast<int>(maxSz));
-
-    UpdateGroupCountLabels();
+    UpdateComponentStats();
 
     mitk::StatusBar::GetInstance()->DisplayText(
       QString("Connected components: %1").arg(m_ComponentSizes.size()).toLocal8Bit().constData());
@@ -550,24 +630,16 @@ void QmitkConnectedComponentsView::OnCreateConnectedComponents()
 
 void QmitkConnectedComponentsView::OnSuggestGroups()
 {
-  if (!m_CCNode)
-  {
-    QMessageBox::information(m_Parent, "Nothing to apply",
-                             "Please create connected components and define at least one group.");
+  mitk::DataNode *labelNode = nullptr;
+  mitk::Image::Pointer labelImage;
+  std::map<PixelType, unsigned long> labelSizes;
+  if (!LoadLabelImage(labelNode, labelImage, labelSizes))
     return;
-  }
 
   if (m_ComponentSizes.empty())
   {
     QMessageBox::information(m_Parent, "No data",
-                             "Please create connected components first.");
-    return;
-  }
-
-  auto ccImage = ResolveConnectedComponentImage(m_CCNode);
-  if (!ccImage)
-  {
-    QMessageBox::warning(m_Parent, "Error", "Connected component image is invalid.");
+                             "The label image contains no labeled voxels.");
     return;
   }
 
@@ -681,40 +753,38 @@ void QmitkConnectedComponentsView::UpdateGroupCountLabels()
 
 void QmitkConnectedComponentsView::OnApplyGroups()
 {
-  if (!m_CCNode || m_GroupWidgets.empty())
+  if (m_GroupWidgets.empty())
   {
     QMessageBox::information(m_Parent, "Nothing to apply",
-                             "Please create connected components and define at least one group.");
+                             "Please define at least one group.");
     return;
   }
 
-  auto ccImage = ResolveConnectedComponentImage(m_CCNode);
-  if (!ccImage)
-  {
-    QMessageBox::warning(m_Parent, "Error", "Connected component image is invalid.");
+  mitk::DataNode *labelNode = nullptr;
+  mitk::Image::Pointer ccImage;
+  std::map<PixelType, unsigned long> labelSizes;
+  if (!LoadLabelImage(labelNode, ccImage, labelSizes))
     return;
-  }
 
   try
   {
     // Build a group-index image: each voxel gets the group index of its label
     // 0 = unassigned
 
-    // First collect group assignments per component label (1-based)
-    // m_ComponentSizes[i] => label i+1 (after relabeling)
-    const int numComponents = static_cast<int>(m_ComponentSizes.size());
-    std::vector<int> labelToGroup(numComponents + 1, 0); // 0 = unassigned
+    // First collect group assignments per label value (later groups win on overlap)
+    const std::size_t maxLabel = labelSizes.empty() ? 0 : static_cast<std::size_t>(labelSizes.rbegin()->first);
+    std::vector<PixelType> labelToGroup(maxLabel + 1, 0); // 0 = unassigned
 
     for (int gi = 0; gi < static_cast<int>(m_GroupWidgets.size()); ++gi)
     {
       auto *gw = m_GroupWidgets[gi];
-      int lo = gw->GetMinSize();
-      int hi = gw->GetMaxSize();
-      for (int li = 1; li <= numComponents; ++li)
+      const long long lo = gw->GetMinSize();
+      const long long hi = gw->GetMaxSize();
+      for (const auto &[lbl, sz] : labelSizes)
       {
-        int sz = static_cast<int>(m_ComponentSizes[static_cast<size_t>(li - 1)]);
-        if (sz >= lo && sz <= hi)
-          labelToGroup[li] = gi + 1; // 1-based group index
+        const auto s = static_cast<long long>(sz);
+        if (s >= lo && s <= hi)
+          labelToGroup[static_cast<std::size_t>(lbl)] = static_cast<PixelType>(gi + 1); // 1-based group index
       }
     }
 
@@ -732,11 +802,9 @@ void QmitkConnectedComponentsView::OnApplyGroups()
       const PixelType *src = reader.GetData();
       PixelType       *dst = writer.GetData();
       std::transform(src, src + total, dst,
-                     [&labelToGroup, numComponents](PixelType lbl) -> PixelType
+                     [&labelToGroup](PixelType lbl) -> PixelType
       {
-        if (lbl > 0 && static_cast<int>(lbl) <= numComponents)
-          return static_cast<PixelType>(labelToGroup[lbl]);
-        return 0;
+        return static_cast<std::size_t>(lbl) < labelToGroup.size() ? labelToGroup[lbl] : PixelType{0};
       });
     }
 
@@ -764,13 +832,13 @@ void QmitkConnectedComponentsView::OnApplyGroups()
     }
 
     // Add/update output node
-    std::string outName = m_CCNode->GetName() + "_Groups";
+    std::string outName = labelNode->GetName() + "_Groups";
     mitk::DataNode::Pointer outNode = GetDataStorage()->GetNamedNode(outName);
     if (!outNode)
     {
       outNode = mitk::DataNode::New();
       outNode->SetName(outName);
-      GetDataStorage()->Add(outNode, m_CCNode);
+      GetDataStorage()->Add(outNode, labelNode);
     }
     outNode->SetData(labelSetImg);
 
@@ -796,19 +864,13 @@ void QmitkConnectedComponentsView::OnExportCSV()
 
 void QmitkConnectedComponentsView::ExportCSV(bool pixelWise)
 {
-  if (!m_CCNode)
-  {
-    QMessageBox::warning(m_Parent, "No CC result",
-                         "Please create connected components first.");
+  // The label image is either the "_CC" result or the selected segmentation itself,
+  // which then is expected to already be a connected-component / label image.
+  mitk::DataNode *labelNode = nullptr;
+  mitk::Image::Pointer ccImage;
+  std::map<PixelType, unsigned long> labelSizes;
+  if (!LoadLabelImage(labelNode, ccImage, labelSizes))
     return;
-  }
-
-  auto *ccImage = ResolveConnectedComponentImage(m_CCNode);
-  if (!ccImage)
-  {
-    QMessageBox::warning(m_Parent, "Error", "Connected component image is invalid.");
-    return;
-  }
 
   // -------------------------------------------------------------------------
   // Ask for output file
@@ -821,20 +883,19 @@ void QmitkConnectedComponentsView::ExportCSV(bool pixelWise)
     return;
 
   // -------------------------------------------------------------------------
-  // Rebuild cluster-label → group-name mapping
+  // Rebuild cluster-label → group-name mapping from the per-label voxel counts
   // -------------------------------------------------------------------------
-  const int numComponents = static_cast<int>(m_ComponentSizes.size());
-  std::vector<std::string> labelToGroupName(static_cast<std::size_t>(numComponents + 1), "");
-  for (int gi = 0; gi < static_cast<int>(m_GroupWidgets.size()); ++gi)
+  const std::size_t maxLabel = labelSizes.empty() ? 0 : static_cast<std::size_t>(labelSizes.rbegin()->first);
+  std::vector<std::string> labelToGroupName(maxLabel + 1, "");
+  for (const auto *gw : m_GroupWidgets)
   {
-    auto *gw = m_GroupWidgets[gi];
-    const int lo = gw->GetMinSize(), hi = gw->GetMaxSize();
+    const long long lo = gw->GetMinSize(), hi = gw->GetMaxSize();
     const std::string name = gw->GetGroupName().toStdString();
-    for (int li = 1; li <= numComponents; ++li)
+    for (const auto &[lbl, sz] : labelSizes)
     {
-      const int sz = static_cast<int>(m_ComponentSizes[static_cast<std::size_t>(li - 1)]);
-      if (sz >= lo && sz <= hi)
-        labelToGroupName[static_cast<std::size_t>(li)] = name;
+      const auto s = static_cast<long long>(sz);
+      if (s >= lo && s <= hi)
+        labelToGroupName[static_cast<std::size_t>(lbl)] = name;
     }
   }
 
@@ -1126,7 +1187,7 @@ void QmitkConnectedComponentsView::ExportCSV(bool pixelWise)
     };
 
     std::unordered_map<PixelType, ClusterAccum> accum;
-    accum.reserve(static_cast<std::size_t>(numComponents));
+    accum.reserve(labelSizes.size());
 
     for (unsigned int z = 0; z < dims[2]; ++z)
     for (unsigned int y = 0; y < dims[1]; ++y)

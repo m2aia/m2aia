@@ -24,6 +24,7 @@ See LICENSE.txt or https://www.github.com/jtfcordes/m2aia for details.
 
 #include <ui_ConnectedComponentsViewControls.h>
 
+#include <map>
 #include <vector>
 
 class QmitkGroupWidget;
@@ -95,6 +96,28 @@ private:
    */
   mitk::Image* ResolveInputImage(mitk::DataNode* node) const;
 
+  /** Returns the node whose image is used as the cluster-label image for
+   *  group suggestion, group application and CSV export:
+   *  - the "_CC" result, if it was computed from the currently selected segmentation
+   *    (or nothing is selected);
+   *  - otherwise the selected segmentation itself, treated as an existing
+   *    connected-component / label image (no "Create connected components" needed).
+   */
+  mitk::DataNode* ResolveLabelNode() const;
+
+  /** Resolves the label node (see ResolveLabelNode), returns its label image as an
+   *  unsigned short image and counts the voxels per label (background 0 excluded).
+   *  Also refreshes m_ComponentSizes and the component statistics in the UI.
+   *  Shows a message box and returns false on failure.
+   */
+  bool LoadLabelImage(mitk::DataNode *&labelNode,
+                      mitk::Image::Pointer &labelImage,
+                      std::map<unsigned short, unsigned long> &labelSizes);
+
+  /** Updates the stats label, group spin-box limits and group match counts
+   *  from m_ComponentSizes. */
+  void UpdateComponentStats();
+
   /**
    * Write a CSV file.
    * @param pixelWise  true → one row per voxel; false → one row per cluster (object-wise means).
@@ -108,11 +131,13 @@ private:
   // Group widgets list (owned by scroll-area widget)
   std::vector<QmitkGroupWidget *> m_GroupWidgets;
 
-  // Current connected-component result
+  // Current connected-component result and the segmentation node it was computed from
   mitk::DataNode::Pointer m_CCNode;
+  mitk::DataNode::Pointer m_CCSourceNode;
 
-  // Component sizes (sorted descending after relabeling)
-  std::vector<unsigned long> m_ComponentSizes;  // index 0 = largest component
+  // Voxel counts of the labels in the current label image, sorted descending
+  // (index 0 = largest). Used for group match counts and spin-box limits only.
+  std::vector<unsigned long> m_ComponentSizes;
 
   // Pre-calculated working image (morphology applied, before CC)
   mitk::Image::Pointer m_WorkingImage;
