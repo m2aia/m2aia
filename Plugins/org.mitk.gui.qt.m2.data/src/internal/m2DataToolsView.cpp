@@ -28,90 +28,98 @@ See LICENSE.txt for details.
 #include <mitkNodePredicateDataType.h>
 #include <mitkNodePredicateNot.h>
 #include <mitkNodePredicateProperty.h>
+#include <mitkNodePredicateFunction.h>
+#include <mitkPointSet.h>
+
+#include <algorithm>
+#include <set>
 
 const std::string m2DataToolsView::VIEW_ID = "org.mitk.views.m2.DataTools";
 
 namespace
 {
   /**
-   * @brief Move a single data object to a new origin.
+   * @brief Add data and every object that carries its own copy of its geometry.
    *
-   * mitk::MultiLabelSegmentation is derived from mitk::SlicedData and not from mitk::Image, so
-   * neither a dynamic_cast to mitk::Image nor a TNodePredicateDataType<mitk::Image> reaches a
-   * segmentation. Its own geometry and the geometry of every group image have to be moved here.
+   * A segmentation's group images hold cloned geometries (the 2D mapper reslices each group with
+   * its own), and a spectrum image owns its index image, mask, points and cached normalization
+   * images, which are not always part of the data storage but are shown later.
    */
-  void SetOriginOfData(mitk::BaseData *data, const mitk::Point3D &origin)
+  void CollectOwnedData(mitk::BaseData *data, std::vector<mitk::BaseData *> &out)
   {
-    if (nullptr == data || nullptr == data->GetGeometry())
+    if (nullptr == data || std::find(out.begin(), out.end(), data) != out.end())
       return;
-
-    data->GetGeometry()->SetOrigin(origin);
+    out.push_back(data);
 
     if (auto segmentation = dynamic_cast<mitk::MultiLabelSegmentation *>(data))
       for (unsigned int group = 0; group < segmentation->GetNumberOfGroups(); ++group)
-        if (auto groupImage = segmentation->GetGroupImage(group))
-          if (auto groupGeometry = groupImage->GetGeometry())
-            groupGeometry->SetOrigin(origin);
+        CollectOwnedData(segmentation->GetGroupImage(group), out);
+
+    if (auto spectrumImage = dynamic_cast<m2::SpectrumImage *>(data))
+    {
+      CollectOwnedData(spectrumImage->GetIndexImage(), out);
+      CollectOwnedData(spectrumImage->GetMultilabelSegmentation(), out);
+      CollectOwnedData(spectrumImage->GetShiftImage(), out);
+      CollectOwnedData(spectrumImage->GetPoints(), out);
+      for (auto &kv : spectrumImage->GetNormalizationImages())
+        CollectOwnedData(kv.second, out);
+    }
   }
 
   /**
-   * @brief Move a node and everything that belongs to it to a new origin.
+   * @brief Translate a node, the data it owns and all of its descendants by the same vector.
    *
-   * This covers the data of the node itself, the images a spectrum image carries internally and
-   * are therefore not part of the data storage (index image, segmentation, points, normalization
-   * images), and all direct child nodes. Child images and segmentations are moved to the same
-   * origin, child point sets are shifted by the same delta the node itself was moved by.
+   * Children are moved by the parent's offset instead of being set to the parent's origin, so a
+   * child whose geometry differs from the parent's keeps its relative position. Point sets are
+   * moved through their geometry, which also holds when that geometry is not the identity.
    */
+  void TranslateNode(mitk::DataStorage *storage, const mitk::DataNode *node, const mitk::Vector3D &delta)
+  {
+    std::vector<mitk::BaseData *> data;
+    CollectOwnedData(node->GetData(), data);
+
+    // Keep the returned smart pointer alive. Iterating over *GetDerivations(...) directly would
+    // free the set before the first iteration, the lifetime of the temporary is not extended.
+    auto descendants = storage->GetDerivations(node, nullptr, false);
+    for (const auto &child : *descendants)
+      CollectOwnedData(child->GetData(), data);
+
+    // A geometry shared by several data objects must be moved only once.
+    std::set<mitk::BaseGeometry *> moved;
+    for (auto d : data)
+    {
+      auto timeGeometry = d->GetTimeGeometry();
+      if (nullptr == timeGeometry)
+        continue;
+      for (mitk::TimeStepType step = 0; step < timeGeometry->CountTimeSteps(); ++step)
+      {
+        auto geometry = timeGeometry->GetGeometryForTimeStep(step);
+        if (geometry.IsNotNull() && moved.insert(geometry.GetPointer()).second)
+          geometry->Translate(delta);
+      }
+      timeGeometry->UpdateBoundingBox();
+      d->Modified();
+    }
+  }
+
+  /// @brief Move a node so that its data's origin ends up at origin, together with everything it owns.
   void MoveNodeToOrigin(mitk::DataStorage *storage, const mitk::DataNode *node, const mitk::Point3D &origin)
   {
     auto data = node->GetData();
     if (nullptr == data || nullptr == data->GetGeometry())
       return;
+    TranslateNode(storage, node, origin - data->GetGeometry()->GetOrigin());
+  }
 
-    const mitk::Point3D prevOrigin = data->GetGeometry()->GetOrigin();
-    SetOriginOfData(data, origin);
-
-    if (auto spectrumImage = dynamic_cast<m2::SpectrumImage *>(data))
-    {
-      std::vector<mitk::BaseData *> ownedData{spectrumImage->GetIndexImage(),
-                                              spectrumImage->GetMultilabelSegmentation(),
-                                              spectrumImage->GetPoints()};
-      for (auto kv : spectrumImage->GetNormalizationImages())
-        ownedData.push_back(kv.second);
-
-      for (auto owned : ownedData)
-        SetOriginOfData(owned, origin);
-    }
-
-    const double dx = origin[0] - prevOrigin[0];
-    const double dy = origin[1] - prevOrigin[1];
-
-    // Keep the returned smart pointer alive. Iterating over *GetDerivations(...) directly would
-    // free the set before the first iteration, the lifetime of the temporary is not extended.
-    auto childNodes = storage->GetDerivations(node);
-    for (auto child : *childNodes)
-    {
-      auto childData = child->GetData();
-
-      if (auto pointSet = dynamic_cast<mitk::PointSet *>(childData))
-      {
-        for (auto p = pointSet->Begin(); p != pointSet->End(); ++p)
-        {
-          auto &point = p->Value();
-          point[0] += dx;
-          point[1] += dy;
-        }
-      }
-      else if (auto image = dynamic_cast<mitk::Image *>(childData))
-      {
-        if (image->IsInitialized())
-          SetOriginOfData(image, origin);
-      }
-      else if (nullptr != dynamic_cast<mitk::MultiLabelSegmentation *>(childData))
-      {
-        SetOriginOfData(childData, origin);
-      }
-    }
+  /// @brief Whether a node is a parent image: an image without a source node that is not a helper object.
+  bool IsParentImageNode(mitk::DataStorage *storage, const mitk::DataNode *node)
+  {
+    if (nullptr == node || nullptr == dynamic_cast<mitk::Image *>(node->GetData()))
+      return false;
+    bool isHelper = false;
+    if (node->GetBoolProperty("helper object", isHelper) && isHelper)
+      return false;
+    return storage->GetSources(node)->empty();
   }
 
   /**
@@ -161,6 +169,21 @@ void m2DataToolsView::CreateQtPartControl(QWidget *parent)
     m_Controls.ReferenceSelectionForScaleBar->SetSelectionIsOptional(true);
     m_Controls.ReferenceSelectionForScaleBar->SetEmptyInfo(QString("Reference image selection"));
     m_Controls.ReferenceSelectionForScaleBar->SetPopUpTitel(QString("Image"));
+
+    auto isParentImage = mitk::NodePredicateFunction::New(
+      [this](const mitk::DataNode *node) { return IsParentImageNode(GetDataStorage(), node); });
+
+    m_Controls.alignImageSelection->SetDataStorage(GetDataStorage());
+    m_Controls.alignImageSelection->SetNodePredicate(isParentImage);
+    m_Controls.alignImageSelection->SetSelectionIsOptional(true);
+    m_Controls.alignImageSelection->SetEmptyInfo(QString("Select images to align"));
+    m_Controls.alignImageSelection->SetPopUpTitel(QString("Images"));
+
+    m_Controls.tilingImageSelection->SetDataStorage(GetDataStorage());
+    m_Controls.tilingImageSelection->SetNodePredicate(isParentImage);
+    m_Controls.tilingImageSelection->SetSelectionIsOptional(true);
+    m_Controls.tilingImageSelection->SetEmptyInfo(QString("Select images to tile"));
+    m_Controls.tilingImageSelection->SetPopUpTitel(QString("Images"));
   }
 
   // disable reference point set
@@ -250,85 +273,54 @@ void m2DataToolsView::CreateQtPartControl(QWidget *parent)
 
 void m2DataToolsView::OnAlignImages()
 {
-  // Get all visible image nodes
-  std::vector<mitk::DataNode::Pointer> nodes;
-  auto allNode = GetDataStorage()->GetAll();
-  
-  for (auto node : *allNode)
-  {
-    if (dynamic_cast<mitk::Image *>(node->GetData()))
-    {
-      if (!node->IsVisible(nullptr))
-        continue;
+  auto storage = GetDataStorage();
+
+  // Only parent images are aligned; sidecar images move with them in MoveNodeToOrigin.
+  std::vector<mitk::DataNode::ConstPointer> nodes;
+  for (const auto &node : m_Controls.alignImageSelection->GetSelectedNodesStdVector())
+    if (IsParentImageNode(storage, node))
       nodes.push_back(node);
-    }
-  }
 
   if (nodes.empty())
     return;
 
-  // Find the image with the greatest extent
-  mitk::DataNode::Pointer referenceNode = nullptr;
+  // The reference is the image with the largest world-space bounding-box diagonal
+  mitk::DataNode::ConstPointer referenceNode = nullptr;
   double maxExtent = 0.0;
-  
-  for (auto node : nodes)
+  for (const auto &node : nodes)
   {
-    if (auto image = dynamic_cast<mitk::Image *>(node->GetData()))
+    const auto geometry = node->GetData()->GetGeometry();
+    double extent = 0.0;
+    for (unsigned int i = 0; i < 3; ++i)
+      extent += geometry->GetExtentInMM(i) * geometry->GetExtentInMM(i);
+    extent = std::sqrt(extent);
+
+    if (extent > maxExtent)
     {
-      auto geometry = image->GetGeometry();
-      auto bounds = geometry->GetBounds();
-      
-      // Calculate extent as the diagonal of the bounding box
-      double width = bounds[1] - bounds[0];
-      double height = bounds[3] - bounds[2];
-      double depth = bounds[5] - bounds[4];
-      double extent = std::sqrt(width * width + height * height + depth * depth);
-      
-      if (extent > maxExtent)
-      {
-        maxExtent = extent;
-        referenceNode = node;
-      }
+      maxExtent = extent;
+      referenceNode = node;
     }
   }
-  
+
   if (!referenceNode)
     return;
-  
+
   // Move the reference image origin to coordinate system origin (0,0,0)
   mitk::Point3D newRefOrigin;
   newRefOrigin.Fill(0.0);
-  MoveNodeToOrigin(GetDataStorage(), referenceNode, newRefOrigin);
+  MoveNodeToOrigin(storage, referenceNode, newRefOrigin);
 
-  // Calculate the geometric center of the reference image (now with origin at 0,0,0)
-  mitk::Point3D referenceCenter = referenceNode->GetData()->GetGeometry()->GetCenter();
+  const mitk::Point3D referenceCenter = referenceNode->GetData()->GetGeometry()->GetCenter();
 
-  // Align all other images to the reference center
-  for (auto node : nodes)
+  // Shift every other selected image so that its centre ends up on the reference centre
+  for (const auto &node : nodes)
   {
-    if (!node->IsVisible(nullptr))
-      continue;
-    
-    // Skip the reference node as it's already positioned
     if (node == referenceNode)
       continue;
-
-    auto image = dynamic_cast<mitk::Image *>(node->GetData());
-    if (nullptr == image)
-      continue;
-
-    auto geometry = image->GetGeometry();
-    mitk::Point3D imageCenter = geometry->GetCenter();
-
-    // Shift the origin so that the image center ends up on the reference center
-    mitk::Point3D origin = geometry->GetOrigin();
-    for (unsigned int i = 0; i < 3; ++i)
-      origin[i] += referenceCenter[i] - imageCenter[i];
-
-    MoveNodeToOrigin(GetDataStorage(), node, origin);
+    TranslateNode(storage, node, referenceCenter - node->GetData()->GetGeometry()->GetCenter());
   }
-  
-  mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
+
+  mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(storage);
 }
 
 void m2DataToolsView::OnResetAlignment()
@@ -363,55 +355,51 @@ void m2DataToolsView::OnEqualizeLW()
 
 void m2DataToolsView::OnApplyTiling()
 {
-  auto rows = m_Controls.mosaicRows->value();
-  unsigned int maxWidth = 0, maxHeight = 0;
+  auto storage = GetDataStorage();
+  const auto rows = m_Controls.mosaicRows->value();
 
-  // Spectrum Image Base nodes should never be child nodes!
-  std::vector<mitk::DataNode::Pointer> nodes;
-  auto allNode = GetDataStorage()->GetAll();
-  for (auto node : *allNode)
-    if (auto image = dynamic_cast<mitk::Image *>(node->GetData()))
-    {
-      if(!node->IsVisible(nullptr))
-        continue;
-
-      maxWidth = std::max(maxWidth, image->GetDimensions()[0]);
-      maxHeight = std::max(maxHeight, image->GetDimensions()[1]);
+  // Only parent images are tiled; sidecar images move with them in TranslateNode.
+  std::vector<mitk::DataNode::ConstPointer> nodes;
+  for (const auto &node : m_Controls.tilingImageSelection->GetSelectedNodesStdVector())
+    if (IsParentImageNode(storage, node))
       nodes.push_back(node);
-    }
 
-  int nodesInRow = std::ceil(nodes.size() / double(rows));
-  MITK_INFO << "NodesInRow: " << nodesInRow;
+  const int nodesInRow = std::ceil(nodes.size() / double(rows));
   if (nodesInRow < 1)
     return;
 
   std::sort(nodes.begin(),
             nodes.end(),
-            [](mitk::DataNode::Pointer &a, mitk::DataNode::Pointer &b) -> bool
+            [](const mitk::DataNode::ConstPointer &a, const mitk::DataNode::ConstPointer &b) -> bool
             { return a->GetName().compare(b->GetName()) < 0; });
 
-  int i = 0;
-  for (auto node : nodes)
+  // Cells are sized by the largest world-space bounding box, so rotated or mirrored images, and
+  // images with different pixel spacings, get the same tile size and do not overlap.
+  auto worldBounds = [](const mitk::DataNode *node)
+  { return node->GetData()->GetGeometry()->CalculateBoundingBoxRelativeToTransform(nullptr); };
+
+  double cellWidth = 0.0, cellHeight = 0.0;
+  for (const auto &node : nodes)
   {
-    if(!node->IsVisible(nullptr))
-      continue;
+    const auto box = worldBounds(node);
+    cellWidth = std::max(cellWidth, box->GetMaximum()[0] - box->GetMinimum()[0]);
+    cellHeight = std::max(cellHeight, box->GetMaximum()[1] - box->GetMinimum()[1]);
+  }
 
-    auto image = dynamic_cast<mitk::Image *>(node->GetData());
-    if (nullptr == image)
-      continue;
+  int i = 0;
+  for (const auto &node : nodes)
+  {
+    // Put the centre of the image's world bounding box on the cell centre and its origin on z = 0
+    const auto boxCenter = worldBounds(node)->GetCenter();
+    mitk::Vector3D delta;
+    delta[0] = cellWidth * ((i % nodesInRow) + 0.5) - boxCenter[0];
+    delta[1] = cellHeight * ((i / nodesInRow) + 0.5) - boxCenter[1];
+    delta[2] = -node->GetData()->GetGeometry()->GetOrigin()[2];
 
-    auto spacing = image->GetGeometry()->GetSpacing();
-    mitk::Point3D origin;
-    origin[0] = maxWidth * int(i % nodesInRow) * spacing[0];
-    origin[1] = maxHeight * int(i / nodesInRow) * spacing[1];
-    origin[2] = 0.0;
-
-    MoveNodeToOrigin(GetDataStorage(), node, origin);
-
+    TranslateNode(storage, node, delta);
     ++i;
   }
-  mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
-  // this->RequestRenderWindowUpdate();
+  mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(storage);
 }
 
 void m2DataToolsView::UpdateColorBarAndRenderWindows()

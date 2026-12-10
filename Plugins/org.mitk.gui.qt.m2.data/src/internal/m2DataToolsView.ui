@@ -50,10 +50,20 @@
       <item>
        <widget class="QLabel" name="label_14">
         <property name="text">
-         <string>Reorder spectrum image nodes in multiple rows. Sorted by name.</string>
+         <string>Arrange the selected images in rows, sorted by name. Only parent images are listed; their child nodes (index, mask, normalization and other derived images, point sets) move with them.</string>
         </property>
         <property name="wordWrap">
          <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QmitkMultiNodeSelectionWidget" name="tilingImageSelection" native="true">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>40</height>
+         </size>
         </property>
        </widget>
       </item>
@@ -119,10 +129,20 @@
       <item>
        <widget class="QLabel" name="label_15">
         <property name="text">
-         <string>Align all images based on their geometric center.</string>
+         <string>Center the selected images on the largest one. Only parent images are listed; their child nodes (index, mask, normalization and other derived images, point sets) move with them.</string>
         </property>
         <property name="wordWrap">
          <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QmitkMultiNodeSelectionWidget" name="alignImageSelection" native="true">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>40</height>
+         </size>
         </property>
        </widget>
       </item>
@@ -444,6 +464,12 @@
    <class>QmitkSingleNodeSelectionWidget</class>
    <extends>QWidget</extends>
    <header>QmitkSingleNodeSelectionWidget.h</header>
+   <container>1</container>
+  </customwidget>
+  <customwidget>
+   <class>QmitkMultiNodeSelectionWidget</class>
+   <extends>QWidget</extends>
+   <header>QmitkMultiNodeSelectionWidget.h</header>
    <container>1</container>
   </customwidget>
  </customwidgets>

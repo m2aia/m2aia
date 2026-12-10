@@ -32,7 +32,9 @@ See LICENSE.txt or https://www.github.com/jtfcordes/m2aia for details.
 #include <mitkRotationOperation.h>
 #include <mitkScaleOperation.h>
 //#include <mitk>
+#include <QGuiApplication>
 #include <QShortcut>
+#include <tuple>
 #include <m2ImzMLSpectrumImage.h>
 #include <mitkApplyTransformMatrixOperation.h>
 #include <mitkInteractionConst.h>
@@ -42,6 +44,14 @@ See LICENSE.txt or https://www.github.com/jtfcordes/m2aia for details.
 #include <vnl/vnl_matrix_fixed.h>
 #include <mitkLabelSetImage.h>
 #include <mitkNodePredicateOr.h>
+#include <m2SpectrumImage.h>
+#include <vtkMatrix4x4.h>
+#include <vtkSmartPointer.h>
+#include <vtkTransform.h>
+
+#include <algorithm>
+#include <map>
+#include <set>
 
 const std::string m2Position::VIEW_ID = "org.mitk.views.m2.Position";
 
@@ -54,18 +64,10 @@ void m2Position::CreateQtPartControl(QWidget *parent)
 
   QShortcut *scRotateLeft = new QShortcut(QKeySequence(Qt::Key_Q), parent);
   QShortcut *scRotateRight = new QShortcut(QKeySequence(Qt::Key_E), parent);
-  QShortcut *scUp = new QShortcut(QKeySequence(Qt::Key_W), parent);
-  QShortcut *scDown = new QShortcut(QKeySequence(Qt::Key_S), parent);
-  QShortcut *scLeft = new QShortcut(QKeySequence(Qt::Key_A), parent);
-  QShortcut *scRight = new QShortcut(QKeySequence(Qt::Key_D), parent);
   QShortcut *scRotatePlus = new QShortcut(QKeySequence(Qt::Key_Plus), parent);
   QShortcut *scRotateMinus = new QShortcut(QKeySequence(Qt::Key_Minus), parent);
   QShortcut *scStepPlus = new QShortcut(QKeySequence(Qt::ControlModifier | Qt::Key_Plus), parent);
   QShortcut *scStepMinus = new QShortcut(QKeySequence(Qt::ControlModifier | Qt::Key_Minus), parent);
-  QShortcut *scUpArrow = new QShortcut(QKeySequence(Qt::Key_Up), parent);
-  QShortcut *scDownArrow = new QShortcut(QKeySequence(Qt::Key_Down), parent);
-  QShortcut *scLeftArrow = new QShortcut(QKeySequence(Qt::Key_Left), parent);
-  QShortcut *scRightArrow = new QShortcut(QKeySequence(Qt::Key_Right), parent);
   QShortcut *scRotateLeftArrow = new QShortcut(QKeySequence(Qt::Key_L), parent);
   QShortcut *scRotateRightArrow = new QShortcut(QKeySequence(Qt::Key_R), parent);
 
@@ -80,30 +82,44 @@ void m2Position::CreateQtPartControl(QWidget *parent)
   connect(scRotateLeftArrow, &QShortcut::activated, [this]() { this->Rotate(-m_Controls.rotationBox->value()); });
   connect(scRotateRightArrow, &QShortcut::activated, [this]() { this->Rotate(m_Controls.rotationBox->value()); });
 
-  auto left = [this]() { this->Move({float(-m_Controls.spnBxStepWidth->value()* 10e-4), 0.0f}); };
-  auto right = [this]() { this->Move({float(m_Controls.spnBxStepWidth->value()* 10e-4), 0.0f}); };
-  auto up = [this]() { this->Move({0.0f, float(-m_Controls.spnBxStepWidth->value()* 10e-4)}); };
-  auto down = [this]() { this->Move({0.0f, float(m_Controls.spnBxStepWidth->value()* 10e-4)}); };
+  // Translation: one step width (µm, converted to mm) per click or key press; holding Alt moves 4x as far.
+  constexpr float altStepFactor = 4.0f;
+  auto move = [this](float dx, float dy, float factor)
+  {
+    const float step = float(m_Controls.spnBxStepWidth->value() * 10e-4) * factor;
+    this->Move({dx * step, dy * step});
+  };
+  auto clickFactor = [altStepFactor]()
+  { return (QGuiApplication::keyboardModifiers() & Qt::AltModifier) ? altStepFactor : 1.0f; };
 
-  connect(m_Controls.btnLeft, &QPushButton::clicked, left);
-  connect(m_Controls.btnRight, &QPushButton::clicked, right);
-  connect(m_Controls.btnUp, &QPushButton::clicked, up);
-  connect(m_Controls.btnDown, &QPushButton::clicked, down);
+  const std::array<std::tuple<QPushButton *, float, float>, 4> moveButtons{{{m_Controls.btnLeft, -1.0f, 0.0f},
+                                                                            {m_Controls.btnRight, 1.0f, 0.0f},
+                                                                            {m_Controls.btnUp, 0.0f, -1.0f},
+                                                                            {m_Controls.btnDown, 0.0f, 1.0f}}};
+  for (const auto &[button, dx, dy] : moveButtons)
+    connect(button, &QPushButton::clicked, [move, clickFactor, dx = dx, dy = dy]() { move(dx, dy, clickFactor()); });
+
+  // A key pressed with Alt is a different key sequence, so every move key gets an Alt variant.
+  const std::array<std::tuple<Qt::Key, float, float>, 8> moveKeys{{{Qt::Key_A, -1.0f, 0.0f},
+                                                                   {Qt::Key_Left, -1.0f, 0.0f},
+                                                                   {Qt::Key_D, 1.0f, 0.0f},
+                                                                   {Qt::Key_Right, 1.0f, 0.0f},
+                                                                   {Qt::Key_W, 0.0f, -1.0f},
+                                                                   {Qt::Key_Up, 0.0f, -1.0f},
+                                                                   {Qt::Key_S, 0.0f, 1.0f},
+                                                                   {Qt::Key_Down, 0.0f, 1.0f}}};
+  for (const auto &[key, dx, dy] : moveKeys)
+  {
+    auto *shortcut = new QShortcut(QKeySequence(key), parent);
+    connect(shortcut, &QShortcut::activated, [move, dx = dx, dy = dy]() { move(dx, dy, 1.0f); });
+    auto *altShortcut = new QShortcut(QKeySequence(Qt::AltModifier | key), parent);
+    connect(altShortcut, &QShortcut::activated, [move, dx = dx, dy = dy, altStepFactor]() { move(dx, dy, altStepFactor); });
+  }
 
   connect(scStepPlus, &QShortcut::activated, [this]() { m_Controls.spnBxStepWidth->setValue(m_Controls.spnBxStepWidth->value() + 5); });
   connect(scStepMinus, &QShortcut::activated, [this]() { m_Controls.spnBxStepWidth->setValue(m_Controls.spnBxStepWidth->value() - 5); });
   connect(scRotatePlus, &QShortcut::activated, [this]() { m_Controls.rotationBox->setValue(m_Controls.rotationBox->value()*1.1); });
   connect(scRotateMinus, &QShortcut::activated, [this]() { m_Controls.rotationBox->setValue(m_Controls.rotationBox->value()*0.9); });
-
-  connect(scUpArrow, &QShortcut::activated, up);
-  connect(scDownArrow, &QShortcut::activated, down);
-  connect(scLeftArrow, &QShortcut::activated, left);
-  connect(scRightArrow, &QShortcut::activated, right);
-  
-  connect(scUp, &QShortcut::activated, up);
-  connect(scDown, &QShortcut::activated, down);
-  connect(scLeft, &QShortcut::activated, left);
-  connect(scRight, &QShortcut::activated, right);
 
   // Spacing / Origin / Direction
   m_Controls.tblDirection->horizontalHeader()->setStretchLastSection(true);
@@ -131,90 +147,164 @@ void m2Position::OnSelectionChanged(berry::IWorkbenchPart::Pointer /*source*/,
   }
 }
 
-// ─── Spacing ─────────────────────────────────────────────────────────────────
+// ─── Geometry helpers ────────────────────────────────────────────────────────
 
-void m2Position::ApplySpacingToData(mitk::BaseData *data, const mitk::Vector3D &spacing)
+namespace
 {
-  data->GetGeometry()->SetSpacing(spacing);
+  /// The data a position operation acts on: an image or a segmentation, otherwise nullptr.
+  mitk::BaseData *GetPositionedData(const mitk::DataNode *node)
+  {
+    if (node == nullptr)
+      return nullptr;
+    auto *data = node->GetData();
+    if (dynamic_cast<mitk::Image *>(data) || dynamic_cast<mitk::MultiLabelSegmentation *>(data))
+      return data;
+    return nullptr;
+  }
+
+  /// Adds data and every object that carries its own copy of its geometry. A segmentation's
+  /// group images hold cloned geometries, and the 2D mapper reslices each group with its own, so
+  /// transforming only the segmentation (or only group 0) leaves the label overlay behind. A
+  /// spectrum image owns its mask, index, shift and cached normalization images; they are not
+  /// always in the data storage, but they are shown later and must line up with the image.
+  void CollectData(mitk::BaseData *data, std::vector<mitk::BaseData *> &out)
+  {
+    if (data == nullptr || std::find(out.begin(), out.end(), data) != out.end())
+      return;
+    out.push_back(data);
+
+    if (auto *segmentation = dynamic_cast<mitk::MultiLabelSegmentation *>(data))
+      for (unsigned int group = 0; group < segmentation->GetNumberOfGroups(); ++group)
+        CollectData(segmentation->GetGroupImage(group), out);
+
+    if (auto *spectrumImage = dynamic_cast<m2::SpectrumImage *>(data))
+    {
+      CollectData(spectrumImage->GetMultilabelSegmentation(), out);
+      CollectData(spectrumImage->GetIndexImage(), out);
+      CollectData(spectrumImage->GetShiftImage(), out);
+      CollectData(spectrumImage->GetPoints(), out);
+      for (auto &entry : spectrumImage->GetNormalizationImages())
+        CollectData(entry.second, out);
+    }
+  }
+} // namespace
+
+std::vector<mitk::BaseData *> m2Position::CollectAlignedData(mitk::DataNode *node) const
+{
+  std::vector<mitk::BaseData *> result;
+  CollectData(GetPositionedData(node), result);
+
+  auto pred = mitk::NodePredicateOr::New(mitk::TNodePredicateDataType<mitk::Image>::New(),
+                                         mitk::TNodePredicateDataType<mitk::MultiLabelSegmentation>::New());
+  auto derivedNodes = GetDataStorage()->GetDerivations(node, pred);
+  for (const auto &derivedNode : *derivedNodes)
+    CollectData(derivedNode->GetData(), result);
+  return result;
 }
 
-void m2Position::ApplySpacing()
+void m2Position::ModifySelectedGeometries(const GeometryModifier &modify)
 {
-  QList<mitk::DataNode::Pointer> nodes = this->GetDataManagerSelection();
+  // A geometry can be reached from several selected nodes (an image selected together with its
+  // mask) or be shared by several data objects; it must be modified exactly once.
+  std::set<mitk::BaseGeometry *> modified;
+  bool any = false;
+
+  for (const auto &node : this->GetDataManagerSelection())
+  {
+    if (GetPositionedData(node) == nullptr)
+      continue;
+
+    for (auto *data : CollectAlignedData(node))
+    {
+      auto *timeGeometry = data->GetTimeGeometry();
+      if (timeGeometry == nullptr)
+        continue;
+      for (mitk::TimeStepType step = 0; step < timeGeometry->CountTimeSteps(); ++step)
+      {
+        auto geometry = timeGeometry->GetGeometryForTimeStep(step);
+        if (geometry.IsNotNull() && modified.insert(geometry.GetPointer()).second)
+          modify(node, geometry);
+      }
+      timeGeometry->UpdateBoundingBox();
+      data->Modified();
+    }
+    node->Modified();
+    any = true;
+  }
+
+  if (!any)
+    return;
+  if (m_Controls.chkAutoFitView->isChecked())
+    mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
+  RequestRenderWindowUpdate();
+  RefreshGeometryInfo();
+}
+
+void m2Position::TransformSelection(const std::function<void(vtkTransform *)> &buildTransform,
+                                    bool aroundSharedCenter)
+{
+  std::vector<mitk::DataNode *> nodes;
+  for (const auto &node : this->GetDataManagerSelection())
+    if (GetPositionedData(node) != nullptr)
+      nodes.push_back(node);
   if (nodes.empty())
     return;
 
+  mitk::Point3D sharedCenter;
+  sharedCenter.Fill(0.0);
+  for (auto *node : nodes)
+  {
+    const auto center = GetPositionedData(node)->GetGeometry()->GetCenter();
+    for (int i = 0; i < 3; ++i)
+      sharedCenter[i] += center[i] / nodes.size();
+  }
+
+  // The operation is defined in world coordinates around a centre and post-composed with each
+  // index-to-world transform, so it acts the same whatever rotation or mirroring the image
+  // already carries.
+  std::map<const mitk::DataNode *, vtkSmartPointer<vtkMatrix4x4>> worldTransforms;
+  for (auto *node : nodes)
+  {
+    const auto center = aroundSharedCenter ? sharedCenter : GetPositionedData(node)->GetGeometry()->GetCenter();
+    auto transform = vtkSmartPointer<vtkTransform>::New();
+    transform->PostMultiply();
+    transform->Translate(-center[0], -center[1], -center[2]);
+    buildTransform(transform);
+    transform->Translate(center[0], center[1], center[2]);
+    worldTransforms[node] = transform->GetMatrix();
+  }
+
+  ModifySelectedGeometries([&worldTransforms](const mitk::DataNode *node, mitk::BaseGeometry *geometry) {
+    geometry->Compose(worldTransforms.at(node));
+  });
+}
+
+// ─── Spacing ─────────────────────────────────────────────────────────────────
+
+void m2Position::ApplySpacing()
+{
   mitk::Vector3D spacing;
   spacing[0] = m_Controls.spnSpacingX->value();
   spacing[1] = m_Controls.spnSpacingY->value();
   spacing[2] = m_Controls.spnSpacingZ->value();
 
-  auto pred = mitk::NodePredicateOr::New(
-    mitk::TNodePredicateDataType<mitk::Image>::New(),
-    mitk::TNodePredicateDataType<mitk::MultiLabelSegmentation>::New());
-
-  for (auto node : nodes)
-  {
-    auto *d = node->GetData();
-    if (dynamic_cast<mitk::Image *>(d) || dynamic_cast<mitk::MultiLabelSegmentation *>(d))
-    {
-      ApplySpacingToData(d, spacing);
-      auto derived = GetDataStorage()->GetDerivations(node, pred);
-      for (auto dd : *derived)
-        ApplySpacingToData(dd->GetData(), spacing);
-    }
-    node->GetData()->Modified();
-  }
-
-  if (m_Controls.chkAutoFitView->isChecked())
-    mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
-  RequestRenderWindowUpdate();
-  RefreshGeometryInfo();
+  ModifySelectedGeometries([&spacing](const mitk::DataNode *, mitk::BaseGeometry *geometry) {
+    geometry->SetSpacing(spacing);
+  });
 }
 
 // ─── Origin ──────────────────────────────────────────────────────────────────
 
-void m2Position::ApplyOriginToData(mitk::BaseData *data, const mitk::Point3D &origin)
-{
-  data->GetGeometry()->SetOrigin(origin);
-}
-
 void m2Position::ApplyOrigin()
 {
-  QList<mitk::DataNode::Pointer> nodes = this->GetDataManagerSelection();
-  if (nodes.empty())
-    return;
-
   mitk::Point3D origin;
   origin[0] = m_Controls.spnOriginX->value();
   origin[1] = m_Controls.spnOriginY->value();
   origin[2] = m_Controls.spnOriginZ->value();
 
-  auto pred = mitk::NodePredicateOr::New(
-    mitk::TNodePredicateDataType<mitk::Image>::New(),
-    mitk::TNodePredicateDataType<mitk::MultiLabelSegmentation>::New());
-
-  for (auto node : nodes)
-  {
-    auto *d = node->GetData();
-
-    if(auto *mls = dynamic_cast<mitk::MultiLabelSegmentation *>(d))
-      d= mls->GetGroupImage(0);
-
-    if (dynamic_cast<mitk::Image *>(d))
-    {
-      ApplyOriginToData(d, origin);
-      auto derived = GetDataStorage()->GetDerivations(node, pred);
-      for (auto dd : *derived)
-        ApplyOriginToData(dd->GetData(), origin);
-    }
-    node->GetData()->Modified();
-  }
-
-  if (m_Controls.chkAutoFitView->isChecked())
-    mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
-  RequestRenderWindowUpdate();
-  RefreshGeometryInfo();
+  ModifySelectedGeometries([&origin](const mitk::DataNode *, mitk::BaseGeometry *geometry) {
+    geometry->SetOrigin(origin);
+  });
 }
 
 // ─── Geometry info refresh ────────────────────────────────────────────────────
@@ -225,18 +315,11 @@ void m2Position::RefreshGeometryInfo()
   mitk::BaseGeometry *geo = nullptr;
   for (auto node : nodes)
   {
-    if (node.IsNotNull())
+    if (auto *data = GetPositionedData(node))
     {
-      auto *d = node->GetData();
-
-      if(auto *mls = dynamic_cast<mitk::MultiLabelSegmentation *>(d))
-        d = mls->GetGroupImage(0);
-
-      if (dynamic_cast<mitk::Image *>(d))
-        geo = d->GetGeometry();
-    }
-    if (geo)
+      geo = data->GetGeometry();
       break;
+    }
   }
 
   if (!geo)
@@ -271,196 +354,22 @@ void m2Position::RefreshGeometryInfo()
   m_Controls.tblDirection->resizeColumnsToContents();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-
-void m2Position::MoveData(mitk::BaseData *data, std::array<float, 2> vec)
-{
-  mitk::Vector3D v;
-  v[0] = vec[0];
-  v[1] = vec[1];
-  v[2] = 0;
-  data->GetGeometry()->Translate(v);
-}
+// ─── Move / Mirror / Rotate ──────────────────────────────────────────────────
 
 void m2Position::Move(std::array<float, 2> vec)
 {
-  QList<mitk::DataNode::Pointer> nodes = this->GetDataManagerSelection();
-  if (nodes.empty())
-    return;
-
-  auto pred = mitk::NodePredicateOr::New(
-    mitk::TNodePredicateDataType<mitk::Image>::New(),
-    mitk::TNodePredicateDataType<mitk::MultiLabelSegmentation>::New());
-
-  for (auto node : nodes)
-  {
-    auto *d = node->GetData();
-
-    if(auto *mls = dynamic_cast<mitk::MultiLabelSegmentation *>(d))
-      d = mls->GetGroupImage(0);
-    
-    if (dynamic_cast<mitk::Image *>(d))
-    {
-      MoveData(d, vec);
-      d->Modified();
-      auto derivedNodes = GetDataStorage()->GetDerivations(node, pred);
-      for (auto derivedNode : *derivedNodes){
-        MoveData(derivedNode->GetData(), vec);
-        derivedNode->GetData()->Modified();
-        derivedNode->Modified();
-      }
-      
-      node->GetData()->Modified();
-      node->Modified();
-      if (m_Controls.chkAutoFitView->isChecked())
-        mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
-      RequestRenderWindowUpdate();
-    }
-  }
-}
-
-void m2Position::MirrorData(mitk::BaseData *data, int w)
-{
-  auto geometry = data->GetGeometry();
-  auto t = geometry->GetVtkTransform();
-  auto m = t->GetMatrix();
-  auto m0 = m->GetElement(0, 0);
-  auto m1 = m->GetElement(1, 1);
-
-  m->SetElement(0, 0, (w == 0) ? -m0 : m0);
-  m->SetElement(1, 1, (w == 1) ? -m1 : m1);
-  geometry->SetIndexToWorldTransformByVtkMatrixWithoutChangingSpacing(m);
-
-  const auto spacing = geometry->GetSpacing();
-  // Use GetExtent() so this works for both Image and MultiLabelSegmentation
-  const double extX = geometry->GetExtent(0);
-  const double extY = geometry->GetExtent(1);
-
-  if (w == 0)
-  {
-    if (m0 < 0)
-      MoveData(data, {-1.0f * float(spacing[0] * extX), 0.0f});
-    else if (m0 > 0)
-      MoveData(data, {1.0f * float(spacing[0] * extX), 0.0f});
-  }
-  else if (w == 1)
-  {
-    if (m1 < 0)
-      MoveData(data, {0.0f, -1.0f * float(spacing[1] * extY)});
-    else if (m1 > 0)
-      MoveData(data, {0.0f, 1.0f * float(spacing[1] * extY)});
-  }
+  TransformSelection([vec](vtkTransform *t) { t->Translate(vec[0], vec[1], 0.0); }, false);
 }
 
 void m2Position::Mirror(int w)
 {
-  QList<mitk::DataNode::Pointer> nodes = this->GetDataManagerSelection();
-  if (nodes.empty())
-    return;
-
-  auto pred = mitk::NodePredicateOr::New(
-    mitk::TNodePredicateDataType<mitk::Image>::New(),
-    mitk::TNodePredicateDataType<mitk::MultiLabelSegmentation>::New());
-
-  for (auto node : nodes)
-  {
-    auto *d = node->GetData();
-    if(auto *mls = dynamic_cast<mitk::MultiLabelSegmentation *>(d))
-      d = mls->GetGroupImage(0);
-
-    if (dynamic_cast<mitk::Image *>(d))
-    {
-      MirrorData(d, w);
-      d->Modified();
-      auto derivedNodes = GetDataStorage()->GetDerivations(node, pred);
-      for (auto derivedNode : *derivedNodes){
-        MirrorData(derivedNode->GetData(), w);
-        derivedNode->GetData()->Modified();
-        derivedNode->Modified();
-      }
-      
-
-      node->GetData()->Modified();
-      node->Modified();
-      if (m_Controls.chkAutoFitView->isChecked())
-        mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
-      RequestRenderWindowUpdate();
-    }
-  }
-}
-
-void m2Position::RotateData(mitk::BaseData *data, float angleDeg, const mitk::Point3D &center)
-{
-  mitk::ScalarType rotAx[3] = {0, 0, 1};
-  std::unique_ptr<mitk::RotationOperation> op(
-    new mitk::RotationOperation(mitk::EOperations::OpROTATE, center, mitk::Vector3D(rotAx), angleDeg));
-  auto manipulated = data->GetGeometry()->Clone();
-  manipulated->ExecuteOperation(op.get());
-  data->GetGeometry()->SetIdentity();
-  data->GetGeometry()->Compose(manipulated->GetIndexToWorldTransform());
+  // Reflect across the world axis about each image's own centre, so the image flips in place
+  // as seen in the view, independent of how it is rotated.
+  TransformSelection([w](vtkTransform *t) { t->Scale(w == 0 ? -1.0 : 1.0, w == 1 ? -1.0 : 1.0, 1.0); }, false);
 }
 
 void m2Position::Rotate(float angleDeg)
 {
-  QList<mitk::DataNode::Pointer> nodes = this->GetDataManagerSelection();
-  if (nodes.empty())
-    return;
-
-  auto pred = mitk::NodePredicateOr::New(
-    mitk::TNodePredicateDataType<mitk::Image>::New(),
-    mitk::TNodePredicateDataType<mitk::MultiLabelSegmentation>::New());
-
-  // Compute the shared bounding-box centre for global rotation
-  mitk::Point3D globalCenter;
-  globalCenter.Fill(0.0);
-  if (!m_Controls.chkRotateLocally->isChecked())
-  {
-    int count = 0;
-    for (auto node : nodes)
-    {
-      auto *d = node->GetData();
-      if(auto *mls = dynamic_cast<mitk::MultiLabelSegmentation *>(d))
-        d = mls->GetGroupImage(0);  
-
-      if (dynamic_cast<mitk::Image *>(d))
-      {
-        const auto &c = d->GetGeometry()->GetCenter();
-        globalCenter[0] += c[0];
-        globalCenter[1] += c[1];
-        globalCenter[2] += c[2];
-        ++count;
-      }
-    }
-    if (count > 0)
-    {
-      globalCenter[0] /= count;
-      globalCenter[1] /= count;
-      globalCenter[2] /= count;
-    }
-  }
-
-  for (auto node : nodes)
-  {
-    auto *d = node->GetData();
-    if(auto *mls = dynamic_cast<mitk::MultiLabelSegmentation *>(d))
-      d = mls->GetGroupImage(0);
-    if (dynamic_cast<mitk::Image *>(d))
-    {
-      const mitk::Point3D center =
-        m_Controls.chkRotateLocally->isChecked() ? d->GetGeometry()->GetCenter() : globalCenter;
-      RotateData(d, angleDeg, center);
-      auto derivedNodes = GetDataStorage()->GetDerivations(node, pred);
-      for (auto derivedNode : *derivedNodes)
-      {
-        RotateData(derivedNode->GetData(), angleDeg, center);
-        derivedNode->GetData()->Modified();
-        derivedNode->Modified();
-      }
-      node->GetData()->Modified();
-      node->Modified();
-      if (m_Controls.chkAutoFitView->isChecked())
-        mitk::RenderingManager::GetInstance()->InitializeViewsByBoundingObjects(this->GetDataStorage());
-      RequestRenderWindowUpdate();
-    }
-  }
+  TransformSelection([angleDeg](vtkTransform *t) { t->RotateWXYZ(angleDeg, 0.0, 0.0, 1.0); },
+                     !m_Controls.chkRotateLocally->isChecked());
 }
