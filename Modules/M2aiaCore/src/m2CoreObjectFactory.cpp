@@ -17,6 +17,7 @@ See LICENSE.txt for details.
 #include <m2CoreObjectFactory.h>
 
 #include <m2ImzMLSpectrumImage.h>
+#include <m2MultiComponentImageVtkMapper2D.h>
 
 #include <mitkLevelWindowProperty.h>
 #include <mitkLookupTableProperty.h>
@@ -34,13 +35,21 @@ m2::CoreObjectFactory::CoreObjectFactory() : mitk::CoreObjectFactoryBase()
 
 m2::CoreObjectFactory::~CoreObjectFactory() {}
 
-mitk::Mapper::Pointer m2::CoreObjectFactory::CreateMapper(mitk::DataNode * /*node*/,
-                                                                               MapperSlotId /*id*/)
+mitk::Mapper::Pointer m2::CoreObjectFactory::CreateMapper(mitk::DataNode *node, MapperSlotId id)
 {
+  if (id == mitk::BaseRenderer::Standard2D && m2::MultiComponentImageVtkMapper2D::IsMultiComponentImageNode(node))
+  {
+    auto mapper = m2::MultiComponentImageVtkMapper2D::New();
+    mapper->SetDataNode(node);
+    return mapper.GetPointer();
+  }
   return nullptr;
 }
 
-void m2::CoreObjectFactory::SetDefaultProperties(mitk::DataNode * /*node*/) {}
+void m2::CoreObjectFactory::SetDefaultProperties(mitk::DataNode *node)
+{
+  m2::MultiComponentImageVtkMapper2D::SetDefaultProperties(node);
+}
 
 struct Register_m2CoreObjectFactory
 {

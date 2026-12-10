@@ -20,6 +20,9 @@ set(H_FILES
   include/m2ISpectrumImageSource.h
 
   include/m2MassSpecVisualizationFilter.h
+  include/m2MultiComponentImageProperties.h
+  include/m2MultiComponentCompositeFilter.h
+  include/m2MultiComponentImageVtkMapper2D.h
   
   include/m2ImzMLSpectrumImage.h
   include/m2ImzMLSpectrumImageSource.hpp
@@ -60,6 +63,9 @@ set(CPP_FILES
   m2HtmlData.cpp
   m2ShiftMapImageFilter.cpp
   m2MassSpecVisualizationFilter.cpp
+  m2MultiComponentImageProperties.cpp
+  m2MultiComponentCompositeFilter.cpp
+  m2MultiComponentImageVtkMapper2D.cpp
   
   IO/m2ImzMLParser.cpp
   IO/m2ImzMLImageIO.cpp

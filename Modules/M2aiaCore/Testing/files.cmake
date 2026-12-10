@@ -8,4 +8,9 @@ set(MODULE_TESTS
   m2ProcessMapTest.cpp
   m2ToleranceTest.cpp
   m2IntervalVectorIOTest.cpp
+  m2MultiComponentImageMapperTest.cpp
+)
+
+set(MODULE_RENDERING_TESTS
+  m2MultiComponentImageRenderingTest.cpp
 )

@@ -34,6 +34,7 @@ See LICENSE.txt for details.
 #include <mitkImagePixelWriteAccessor.h>
 #include <mitkLabelSetImage.h>
 #include <mitkProperties.h>
+#include <cmath>
 #include <mutex>
 #include <sstream>
 #include <signal/m2Baseline.h>
@@ -620,7 +621,28 @@ void m2::ImzMLSpectrumImageSource<MassAxisType, IntensityType>::InitializeGeomet
     }
 
     if (!ok)
+    {
       MITK_WARN << "Invalid direction matrix metadata. Falling back to identity direction.";
+      d.SetIdentity();
+    }
+    else
+    {
+      // Older M2aia versions wrote the index-to-world matrix (direction * spacing) as
+      // "direction matrix". Spacing is applied from the pixel size, so normalize columns.
+      bool normalized = false;
+      for (unsigned int col = 0; col < 3; ++col)
+      {
+        const double norm = std::sqrt(d[0][col] * d[0][col] + d[1][col] * d[1][col] + d[2][col] * d[2][col]);
+        if (norm > 0.0 && std::abs(norm - 1.0) > 1e-6)
+        {
+          for (unsigned int row = 0; row < 3; ++row)
+            d[row][col] /= norm;
+          normalized = true;
+        }
+      }
+      if (normalized)
+        MITK_WARN << "Direction matrix columns are not unit vectors (spacing included?). Normalized.";
+    }
   }
 
   // MITK_INFO << "Direction matrix:" << std::endl

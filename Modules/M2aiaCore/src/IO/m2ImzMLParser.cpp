@@ -221,7 +221,6 @@ void m2::ImzMLParser::ReadImageMetaData(m2::ImzMLSpectrumImage::Pointer data)
 
     auto stoui = [](const std::string &s) -> unsigned int { return std::stoul(s); };
     auto stod = [](const std::string &s) -> double { return std::stod(s); };
-    auto stol = [](const std::string &s) -> long { return std::stol(s); };
 
     // Attention: we need to provide default values for the name to avoid frequently observed typos(pixel instead of
     // pixels). https://github.com/m2aia/imzML/blob/master/imagingMS.obo#L136
@@ -274,13 +273,13 @@ void m2::ImzMLParser::ReadImageMetaData(m2::ImzMLSpectrumImage::Pointer data)
     // https://github.com/m2aia/imzML/blob/master/imagingMS.obo#L220
     accession_map["IMS:1000053"] = [&](auto line)
     {
-      ValueToProperty(line, std::bind(m2::MicroMeterToMilliMeter, std::bind(stol, _1)));
+      ValueToProperty(line, std::bind(m2::MicroMeterToMilliMeter, std::bind(stod, _1)));
     }; //, "[IMS:1000053] absolute position offset x"s
 
     // https://github.com/m2aia/imzML/blob/master/imagingMS.obo#L228
     accession_map["IMS:1000054"] = [&](auto line)
     {
-      ValueToProperty(line, std::bind(m2::MicroMeterToMilliMeter, std::bind(stol, _1)));
+      ValueToProperty(line, std::bind(m2::MicroMeterToMilliMeter, std::bind(stod, _1)));
     }; //, "[IMS:1000054] absolute position offset y"s
 
     // Not supported by IMS obo.

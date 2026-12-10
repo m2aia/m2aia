@@ -19,6 +19,7 @@ See LICENSE.txt or https://www.github.com/jtfcordes/m2aia for details.
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <itkMath.h>
+#include <itksys/Directory.hxx>
 #include <itksys/SystemTools.hxx>
 #include <m2CoreCommon.h>
 #include <m2ImzMLEngine.h>
@@ -35,8 +36,13 @@ See LICENSE.txt or https://www.github.com/jtfcordes/m2aia for details.
 #include <mitkImageCast.h>
 #include <signal/m2PeakDetection.h>
 #include <signal/m2Pooling.h>
+#include <algorithm>
+#include <array>
 #include <cstdio>
+#include <fstream>
 #include <iomanip>
+#include <set>
+#include <vector>
 #include <limits>
 #include <sstream>
 
@@ -171,6 +177,10 @@ namespace m2
         const auto *vtkMatrix = geometry->GetVtkMatrix();
         if (vtkMatrix)
         {
+          // The vtk matrix is the index-to-world matrix (direction * spacing). The imzML
+          // "direction matrix" is read back as a pure ITK direction (spacing is applied
+          // separately from the pixel size), so the spacing has to be divided out here.
+          const auto spacing = geometry->GetSpacing();
           std::ostringstream dirStream;
           dirStream << std::setprecision(std::numeric_limits<double>::digits10 + 1);
           for (unsigned int row = 0; row < 3; ++row)
@@ -179,7 +189,8 @@ namespace m2
             {
               if (row != 0 || col != 0)
                 dirStream << ' ';
-              dirStream << vtkMatrix->GetElement(row, col);
+              const double s = spacing[col] != 0.0 ? spacing[col] : 1.0;
+              dirStream << vtkMatrix->GetElement(row, col) / s;
             }
           }
           newDirectionMatrix = dirStream.str();
@@ -251,6 +262,30 @@ namespace m2
           continue;
         }
 
+        // Geometry entries missing in the source file are added to the scan settings
+        if (line.find("</scanSettings>") != std::string::npos)
+        {
+          const std::string indent = "      ";
+          if (!patchedOffsetX)
+          {
+            out << indent << "<cvParam cvRef=\"IMS\" accession=\"IMS:1000053\" name=\"absolute position offset x\" value=\""
+                << newOffsetX << "\" unitCvRef=\"UO\" unitAccession=\"UO:0000017\" unitName=\"micrometer\"/>\n";
+            patchedOffsetX = true;
+          }
+          if (!patchedOffsetY)
+          {
+            out << indent << "<cvParam cvRef=\"IMS\" accession=\"IMS:1000054\" name=\"absolute position offset y\" value=\""
+                << newOffsetY << "\" unitCvRef=\"UO\" unitAccession=\"UO:0000017\" unitName=\"micrometer\"/>\n";
+            patchedOffsetY = true;
+          }
+          if (!patchedDirectionMatrix)
+          {
+            out << indent << "<userParam name=\"direction matrix\" value=\"" << newDirectionMatrix
+                << "\" type=\"xsd:string\"/>\n";
+            patchedDirectionMatrix = true;
+          }
+        }
+
         out << outputLine << "\n";
       }
 
@@ -286,6 +321,226 @@ namespace m2
       if (itksys::SystemTools::FileExists(sidecarPath))
         return sidecarPath;
       return legacyPath;
+    }
+
+    bool ReadFileToString(const std::string &path, std::string &content)
+    {
+      std::ifstream in(path, std::ios::binary);
+      if (!in)
+        return false;
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      content = ss.str();
+      return static_cast<bool>(in) || in.eof();
+    }
+
+    bool WriteStringToFile(const std::string &path, const std::string &content)
+    {
+      const std::string tempPath = path + ".tmp";
+      {
+        std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
+        if (!out)
+          return false;
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!out)
+          return false;
+      }
+      itksys::SystemTools::RemoveFile(path);
+      if (std::rename(tempPath.c_str(), path.c_str()) != 0)
+      {
+        itksys::SystemTools::CopyFileAlways(tempPath, path);
+        itksys::SystemTools::RemoveFile(tempPath);
+      }
+      return true;
+    }
+
+    std::string Trim(const std::string &s)
+    {
+      const auto b = s.find_first_not_of(" \t\r");
+      if (b == std::string::npos)
+        return {};
+      const auto e = s.find_last_not_of(" \t\r");
+      return s.substr(b, e - b + 1);
+    }
+
+    /**
+     * Rewrites the geometry fields (space, space origin, space directions) of an
+     * attached-header NRRD so that it matches the given geometry. Everything else
+     * (custom key/value pairs such as MITK label metadata, encoding and the data
+     * payload) is copied unchanged. Returns false if the file is not a NRRD with
+     * three spatial axes matching the image dimensions; the caller then falls back
+     * to a plain copy.
+     */
+    bool WriteNrrdWithGeometry(const std::string &srcPath,
+                               const std::string &dstPath,
+                               const mitk::BaseGeometry *geometry,
+                               const std::vector<std::array<unsigned int, 3>> &acceptedDims)
+    {
+      std::string content;
+      if (!ReadFileToString(srcPath, content) || content.compare(0, 4, "NRRD") != 0)
+        return false;
+
+      // Header ends at the first empty line; the (possibly compressed) payload follows verbatim.
+      std::size_t headerEnd = std::string::npos, payloadStart = std::string::npos;
+      if ((headerEnd = content.find("\n\n")) != std::string::npos)
+        payloadStart = headerEnd + 2;
+      else if ((headerEnd = content.find("\r\n\r\n")) != std::string::npos)
+        payloadStart = headerEnd + 4;
+      else
+        return false;
+
+      std::vector<std::string> lines;
+      {
+        std::istringstream hs(content.substr(0, headerEnd));
+        std::string l;
+        while (std::getline(hs, l))
+          lines.push_back(Trim(l));
+      }
+
+      std::vector<std::string> sizes, directions;
+      for (const auto &l : lines)
+      {
+        if (l.rfind("#", 0) == 0)
+          continue;
+        const auto colon = l.find(": ");
+        if (colon == std::string::npos || l.find(":=") != std::string::npos)
+          continue;
+        const auto key = l.substr(0, colon);
+        std::istringstream vs(l.substr(colon + 2));
+        std::vector<std::string> tokens;
+        for (std::string t; vs >> t;)
+          tokens.push_back(t);
+        if (key == "sizes")
+          sizes = tokens;
+        else if (key == "space directions")
+          directions = tokens;
+      }
+
+      if (sizes.empty() || sizes.size() != directions.size())
+        return false;
+
+      std::vector<unsigned int> spatialSizes;
+      for (std::size_t i = 0; i < sizes.size(); ++i)
+        if (directions[i] != "none")
+          spatialSizes.push_back(static_cast<unsigned int>(std::stoul(sizes[i])));
+
+      const bool sizeMatches =
+        spatialSizes.size() == 3 &&
+        std::any_of(acceptedDims.begin(), acceptedDims.end(), [&](const std::array<unsigned int, 3> &d) {
+          return spatialSizes[0] == d[0] && spatialSizes[1] == d[1] && spatialSizes[2] == d[2];
+        });
+      if (!sizeMatches)
+      {
+        MITK_WARN << "[ImzMLImageIO::Write] Sidecar dimensions do not match the imzML image, geometry not updated: "
+                  << srcPath;
+        return false;
+      }
+
+      const auto *m = geometry->GetVtkMatrix();
+      const auto origin = geometry->GetOrigin();
+      const auto vec = [](double a, double b, double c) {
+        return "(" + FormatDouble(a) + "," + FormatDouble(b) + "," + FormatDouble(c) + ")";
+      };
+
+      std::string newDirections;
+      for (std::size_t i = 0, axis = 0; i < directions.size(); ++i)
+      {
+        if (i)
+          newDirections += ' ';
+        if (directions[i] == "none")
+          newDirections += "none";
+        else
+        {
+          newDirections += vec(m->GetElement(0, axis), m->GetElement(1, axis), m->GetElement(2, axis));
+          ++axis;
+        }
+      }
+
+      std::ostringstream header;
+      bool wroteOrigin = false;
+      for (const auto &l : lines)
+      {
+        if (l.rfind("space dimension:", 0) == 0)
+          continue; // mutually exclusive with "space:"; we always write an LPS space below
+        if (l.rfind("space:", 0) == 0)
+        {
+          header << "space: left-posterior-superior\n";
+          continue;
+        }
+        if (l.rfind("space origin:", 0) == 0)
+        {
+          header << "space origin: " << vec(origin[0], origin[1], origin[2]) << "\n";
+          wroteOrigin = true;
+          continue;
+        }
+        if (l.rfind("space directions:", 0) == 0)
+        {
+          header << "space directions: " << newDirections << "\n";
+          if (!wroteOrigin && std::none_of(lines.begin(), lines.end(), [](const std::string &x) {
+                return x.rfind("space origin:", 0) == 0;
+              }))
+          {
+            header << "space origin: " << vec(origin[0], origin[1], origin[2]) << "\n";
+            wroteOrigin = true;
+          }
+          continue;
+        }
+        header << l << "\n";
+      }
+      header << "\n";
+
+      if (!WriteStringToFile(dstPath, header.str() + content.substr(payloadStart)))
+        return false;
+      return true;
+    }
+
+    /**
+     * Collects the files associated with an imzML (masks, normalization images,
+     * label images, shift images, point sets, ...). A file belongs to the imzML
+     * with stem S if its name is "S.<suffix>" or "S-<suffix>". Files that belong to
+     * a different imzML sharing the prefix (e.g. "S.part.imzML") are skipped.
+     */
+    std::vector<std::string> FindAssociatedSuffixes(const std::string &dir, const std::string &stem)
+    {
+      std::vector<std::string> suffixes;
+      itksys::Directory directory;
+      if (!itksys::SystemTools::FileIsDirectory(dir) || !directory.Load(dir))
+        return suffixes;
+
+      for (unsigned long i = 0; i < directory.GetNumberOfFiles(); ++i)
+      {
+        const std::string name = directory.GetFile(i);
+        if (name.size() <= stem.size() || name.compare(0, stem.size(), stem) != 0)
+          continue;
+        const std::string suffix = name.substr(stem.size());
+        if (suffix[0] != '.' && suffix[0] != '-')
+          continue;
+        if (itksys::SystemTools::FileIsDirectory(dir + "/" + name))
+          continue;
+
+        // image sidecars (masks, normalization, labels, shift images, ...) and point sets
+        const std::string lower = itksys::SystemTools::LowerCase(suffix);
+        const auto endsWith = [&lower](const std::string &ext) {
+          return lower.size() >= ext.size() && lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0;
+        };
+        if (!endsWith(".nrrd") && !endsWith(".mps"))
+          continue;
+
+        // "S.part.TIC.nrrd" belongs to "S.part.imzML" if that exists
+        if (suffix[0] == '.')
+        {
+          const auto next = suffix.find('.', 1);
+          if (next != std::string::npos)
+          {
+            const std::string otherStem = dir + "/" + stem + suffix.substr(0, next);
+            if (itksys::SystemTools::FileExists(otherStem + ".imzML") ||
+                itksys::SystemTools::FileExists(otherStem + ".imzml"))
+              continue;
+          }
+        }
+        suffixes.push_back(suffix);
+      }
+      return suffixes;
     }
   }
 
@@ -409,28 +664,69 @@ namespace m2
         itksys::SystemTools::CopyFileAlways(srcIbd, dstIbd);
         }
 
-      auto srcBase = itksys::SystemTools::GetFilenameWithoutExtension(srcImzML);
-      auto dstBase = itksys::SystemTools::GetFilenameWithoutExtension(dstImzML);
-
-      // Copy associated files if they exist at the source
-      auto copyIfExists = [&](const std::string &suffix)
+      // Copy associated (sidecar) files. Both layouts used by the reader are supported:
+      //   legacy:  <dir>/<stem><suffix>
+      //   sidecar: <dir>/<stem>/<stem><suffix>
+      // The layout of the source is mirrored at the destination. Image sidecars (.nrrd)
+      // get the geometry of the written imzML (origin, spacing, direction), so they stay
+      // aligned with it when the image geometry was changed (e.g. by registration).
+      const auto src = BuildAssociatedPaths(srcImzML);
+      const auto dst = BuildAssociatedPaths(dstImzML);
+      const auto *geometry = input->GetGeometry();
+      // Sidecars may follow the loaded (cropped to valid pixels) size or the size given in the imzML header.
+      std::vector<std::array<unsigned int, 3>> dims = {{input->GetDimension(0), input->GetDimension(1), input->GetDimension(2)}};
       {
-        const std::string src = srcBase + suffix;
-        if (itksys::SystemTools::FileExists(src))
+        const auto hx = input->GetProperty("(original imzML value) [IMS:1000042] max count of pixels x");
+        const auto hy = input->GetProperty("(original imzML value) [IMS:1000043] max count of pixels y");
+        if (hx && hy)
+          dims.push_back({input->GetPropertyValue<unsigned>("(original imzML value) [IMS:1000042] max count of pixels x"),
+                          input->GetPropertyValue<unsigned>("(original imzML value) [IMS:1000043] max count of pixels y"),
+                          input->GetDimension(2)});
+      }
+
+      // The point set the reader attached to the image (see LoadAssociatedData). It is moved
+      // together with the image in the application, so the in-memory version is written instead
+      // of the file; the .mps format stores the point set geometry, which carries the move.
+      const std::string loadedPointsFile = PreferSidecarThenLegacy(src.sidecarBase + ".mps", src.legacyBase + ".mps");
+      const auto points = input->GetPoints();
+
+      const auto writeAssociated = [&](const std::string &srcFile, const std::string &dstFile)
+      {
+        const std::string lower = itksys::SystemTools::LowerCase(srcFile);
+        const bool isNrrd = lower.size() > 5 && lower.compare(lower.size() - 5, 5, ".nrrd") == 0;
+        if (isNrrd && geometry && WriteNrrdWithGeometry(srcFile, dstFile, geometry, dims))
         {
-          const std::string dst = dstBase + suffix;
-          MITK_INFO << "[ImzMLImageIO::Write] Copy: " << src << " -> " << dst;
-          itksys::SystemTools::CopyFileAlways(src, dst);
+          MITK_INFO << "[ImzMLImageIO::Write] Copy (geometry aligned): " << srcFile << " -> " << dstFile;
+          return;
         }
+        if (points.IsNotNull() && itksys::SystemTools::SameFile(srcFile, loadedPointsFile))
+        {
+          MITK_INFO << "[ImzMLImageIO::Write] Write current point set: " << srcFile << " -> " << dstFile;
+          mitk::IOUtil::Save(points, dstFile);
+          return;
+        }
+        if (itksys::SystemTools::SameFile(srcFile, dstFile))
+          return;
+        if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".mps") == 0)
+          MITK_WARN << "[ImzMLImageIO::Write] Point set copied unchanged (world coordinates are not re-mapped): " << srcFile;
+        MITK_INFO << "[ImzMLImageIO::Write] Copy: " << srcFile << " -> " << dstFile;
+        itksys::SystemTools::CopyFileAlways(srcFile, dstFile);
       };
 
-      copyIfExists(".mask.nrrd");
-      copyIfExists(".shift.nrrd");
-      copyIfExists(".mps");
-      for (auto type : m2::NormalizationStrategyTypeList)
+      std::set<std::string> handledSuffixes;
+      for (const auto &suffix : FindAssociatedSuffixes(src.sidecarDir, src.fileStem))
       {
-        const auto typeName = m2::NormalizationStrategyTypeNames[to_underlying(type)];
-        copyIfExists("." + typeName + ".nrrd");
+        itksys::SystemTools::MakeDirectory(dst.sidecarDir);
+        writeAssociated(src.sidecarBase + suffix, dst.sidecarBase + suffix);
+        handledSuffixes.insert(suffix);
+      }
+
+      const std::string srcDir = itksys::SystemTools::GetParentDirectory(srcImzML);
+      for (const auto &suffix : FindAssociatedSuffixes(srcDir, src.fileStem))
+      {
+        if (handledSuffixes.count(suffix)) // the reader prefers the sidecar directory
+          continue;
+        writeAssociated(src.legacyBase + suffix, dst.legacyBase + suffix);
       }
     }
 
